@@ -40,10 +40,16 @@ def email_choice_keyboard(emails: list[str]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(buttons)
 
 
-def resume_choice_keyboard(resume_files: list[Path]) -> InlineKeyboardMarkup:
+def resume_choice_keyboard(
+    resume_files: list[Path], *, callback_prefix: str = "resume_"
+) -> InlineKeyboardMarkup:
     """Build numbered resume selection keyboard."""
     buttons = [
-        [InlineKeyboardButton(f"{i + 1}️⃣ {path.name}", callback_data=f"resume_{i}")]
+        [
+            InlineKeyboardButton(
+                f"{i + 1}️⃣ {path.name}", callback_data=f"{callback_prefix}{i}"
+            )
+        ]
         for i, path in enumerate(resume_files)
     ]
     return InlineKeyboardMarkup(buttons)

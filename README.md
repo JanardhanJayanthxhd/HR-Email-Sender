@@ -5,7 +5,7 @@ A Telegram bot that reads a job post, identifies a matching role and application
 ## What it does
 
 - Extracts the company and one relevant role from a pasted job post. Email addresses are found directly from the text; all detected addresses are included in the message's To field.
-- Lets you choose between a slightly detailed or straightforward email template.
+- Lets you choose between a slightly detailed or straightforward email template and, when multiple PDFs are available, choose a resume for each application.
 - Lets you review, edit, send, or skip the email.
 - Attaches a PDF resume and records sent or skipped applications in SQLite.
 - Shows prior sent applications for extracted HR email addresses, including role and timestamp.
@@ -155,12 +155,14 @@ python -m src.main
 
 In Telegram:
 
-1. Send `/start` and choose a resume if prompted.
+1. Send `/start`.
 2. Paste a job post that includes an application email address.
-3. Review the selected role and choose template **1** or **2**.
+3. Review the selected role and choose template **1** or **2**. If multiple resume PDFs are in `resume/`, choose which one to attach to that application.
 4. Review the generated email, then choose **Send**, **Edit**, or **Skip**.
 
 Use `/help` for the bot's command summary and `/resume` to change the selected resume.
+
+At startup, the bot checks that at least one PDF resume is present and that the configured LLM responds. It exits with an error if either check fails.
 
 ## Troubleshooting
 

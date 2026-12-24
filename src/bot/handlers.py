@@ -3,7 +3,7 @@ import uuid
 from pathlib import Path
 
 from email_validator import EmailNotValidError, validate_email
-from telegram import Update
+from telegram import Message, Update
 from telegram.ext import ContextTypes
 
 from src.bot.auth import authorized_only
@@ -19,6 +19,7 @@ from src.llm.factory import get_llm
 from src.logger import log
 from src.mailer.email_templates import EMAIL_TEMPLATES, render_email_template
 from src.mailer.gmail import send_email
+from src.models import JobPost
 from src.storage.db import (
     get_applications_by_hr_email,
     get_daily_send_count,
@@ -71,10 +72,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Send me a LinkedIn job post to get started."
         )
     else:
-        context.user_data["resume_files"] = resume_files
         await update.message.reply_text(
-            "Found multiple resumes. Which one should I use?",
-            reply_markup=resume_choice_keyboard(resume_files),
+            f"👋 Welcome! Found {len(resume_files)} resumes. "
+            "You'll choose one when selecting an email template.\n\n"
+            "Send me a LinkedIn job post to get started."
         )
 
 
@@ -87,7 +88,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 **How to use:**
 1. Paste a LinkedIn job post
 2. I'll select one role that best matches your Python/backend/AI experience
-3. Choose an email template
+3. Choose an email template and, if multiple PDFs are available, a resume
 4. Review, edit, send, or skip the email
 
 **Commands:**
@@ -223,13 +224,20 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 history_text = "\n\nNo previous sent applications found for these HR emails."
 
         context.user_data["pending_application"] = {"job_post": job_post}
+        resume_count = len(_list_resumes())
+        resume_instruction = (
+            " You will then choose a resume to attach."
+            if resume_count > 1
+            else ""
+        )
         await message.reply_text(
             "📋 Extracted job details:\n"
             f"company name: {job_post.company}\n"
             f"hr email(s): {', '.join(job_post.hr_emails)}\n"
             f"role: {job_post.role}\n\n"
             f"{history_text}\n\n"
-            f"Choose an email template (1-{len(EMAIL_TEMPLATES)}):",
+            f"Choose an email template (1-{len(EMAIL_TEMPLATES)}):"
+            f"{resume_instruction}",
             reply_markup=email_template_keyboard(),
         )
 
@@ -245,48 +253,164 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_template_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Render the user's selected email template for the pending application."""
     query = update.callback_query
+    if query is None:
+        log.warning("Template selection received without a callback query")
+        return
     await query.answer()
 
-    pending = context.user_data.get("pending_application")
+    message = query.message
+    if not isinstance(message, Message):
+        log.warning("Template selection received without an accessible message")
+        return
+
+    user_data = context.user_data
+    if user_data is None:
+        await message.reply_text("❌ Session state is unavailable. Please try again.")
+        return
+
+    pending = user_data.get("pending_application")
     if not pending:
-        await query.message.reply_text(
+        await message.reply_text(
             "❌ This template selection expired. Send the job post again."
+        )
+        return
+
+    if not isinstance(query.data, str):
+        await message.reply_text(
+            "❌ Invalid template selection. Please send the job post again."
         )
         return
 
     try:
         template_number = int(query.data.removeprefix("template_"))
         job_post = pending["job_post"]
-        draft = render_email_template(
-            template_number,
-            company=job_post.company,
-            role=job_post.role,
+        if not 1 <= template_number <= len(EMAIL_TEMPLATES):
+            raise ValueError("Template number is out of range")
+        resume_files = _list_resumes()
+        if not resume_files:
+            await message.reply_text(
+                "❌ No resume found. Please add a PDF to the resume/ directory."
+            )
+            return
+        if len(resume_files) > 1:
+            pending["template_number"] = template_number
+            pending["resume_files"] = resume_files
+            await message.reply_text(
+                "Choose a resume to attach to this application:",
+                reply_markup=resume_choice_keyboard(
+                    resume_files, callback_prefix="application_resume_"
+                ),
+            )
+            return
+
+        resume_path = resume_files[0]
+        user_data["selected_resume"] = resume_path
+        await _send_email_draft(
+            message, context, job_post, template_number, resume_path
         )
     except (ValueError, KeyError):
         log.warning("Invalid or incomplete email template selection")
-        await query.message.reply_text(
+        await message.reply_text(
             "❌ Invalid template selection. Please send the job post again."
         )
+
+
+async def _send_email_draft(
+    message: Message,
+    context: ContextTypes.DEFAULT_TYPE,
+    job_post: JobPost,
+    template_number: int,
+    resume_path: Path,
+) -> None:
+    user_data = context.user_data
+    if user_data is None:
+        await message.reply_text("❌ Session state is unavailable. Please try again.")
         return
 
+    draft = render_email_template(
+        template_number,
+        company=job_post.company,
+        role=job_post.role,
+    )
+
     draft_id = str(uuid.uuid4())[:8]
-    context.user_data[draft_id] = {
+    user_data[draft_id] = {
         "job_post": job_post,
         "subject": draft.subject,
         "body": draft.body,
+        "resume_path": resume_path,
     }
-    del context.user_data["pending_application"]
+    del user_data["pending_application"]
 
-    await query.message.reply_text(
+    await message.reply_text(
         f"📋 **Job Details:**\n"
         f"Company: {job_post.company}\n"
         f"Role: {job_post.role}\n"
-        f"HR: {', '.join(job_post.hr_emails)}\n\n"
+        f"HR: {', '.join(job_post.hr_emails)}\n"
+        f"Resume: {resume_path.name}\n\n"
         f"📧 **Draft Email ({template_number}. "
         f"{EMAIL_TEMPLATES[template_number - 1].name}):**\n\n"
         f"**Subject:** {draft.subject}\n\n"
         f"{draft.body}",
         reply_markup=approval_keyboard(draft_id),
+    )
+
+
+@authorized_only(settings)
+async def handle_application_resume_choice(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    """Complete an application's draft after a resume was chosen."""
+    query = update.callback_query
+    if query is None:
+        log.warning("Application resume selection received without a callback query")
+        return
+    await query.answer()
+
+    message = query.message
+    if not isinstance(message, Message):
+        log.warning("Application resume selection received without an accessible message")
+        return
+
+    user_data = context.user_data
+    if user_data is None:
+        await message.reply_text("❌ Session state is unavailable. Please try again.")
+        return
+
+    pending = user_data.get("pending_application")
+    if not pending or "template_number" not in pending:
+        await message.reply_text(
+            "❌ This resume selection expired. Send the job post again."
+        )
+        return
+
+    if not isinstance(query.data, str):
+        await message.reply_text(
+            "❌ Invalid resume selection. Please send the job post again."
+        )
+        return
+
+    try:
+        index = int(query.data.removeprefix("application_resume_"))
+        resume_files = pending["resume_files"]
+        if not 0 <= index < len(resume_files):
+            raise ValueError("Resume index is out of range")
+        resume_path = resume_files[index]
+        if not resume_path.is_file():
+            raise ValueError("Selected resume is no longer available")
+
+        template_number = pending["template_number"]
+        job_post = pending["job_post"]
+    except (ValueError, KeyError, TypeError):
+        log.warning("Invalid or incomplete application resume selection")
+        await message.reply_text(
+            "❌ Invalid resume selection. Please send the job post again."
+        )
+        return
+
+    user_data["selected_resume"] = resume_path
+    await _send_email_draft(
+        message, context, job_post, template_number, resume_path
     )
 
 
@@ -320,11 +444,17 @@ async def handle_send_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
-    # Get resume
-    resume_path = _get_selected_resume(context)
+    # Use the resume selected for this specific draft.
+    resume_path = draft_data.get("resume_path")
+    if isinstance(resume_path, str):
+        resume_path = Path(resume_path)
+    if isinstance(resume_path, Path):
+        resume_path = resume_path if resume_path.is_file() else None
+    else:
+        resume_path = _get_selected_resume(context)
     if resume_path is None:
         await update.callback_query.message.reply_text(
-            "❌ Resume not found. Please use /resume to select a PDF."
+            "❌ Resume not found. Please use /resume to select an available PDF."
         )
         return
 
@@ -485,10 +615,10 @@ async def handle_resume_choice(update: Update, context: ContextTypes.DEFAULT_TYP
     """Handle resume selection from multiple files."""
     await update.callback_query.answer()
 
-    index = int(update.callback_query.data.replace("resume_", ""))
+    index = int(update.callback_query.data.removeprefix("resume_"))
     resume_files = context.user_data.get("resume_files", [])
 
-    if index < len(resume_files):
+    if 0 <= index < len(resume_files):
         context.user_data["selected_resume"] = resume_files[index]
         await update.callback_query.message.reply_text(
             f"✅ Selected: {resume_files[index].name}\n\nSend me a job post to get started."

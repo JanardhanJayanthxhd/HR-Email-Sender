@@ -1,12 +1,14 @@
 import asyncio
 
 from src.config import settings
+from src.health import run_startup_health_check
 from src.logger import log
 from src.storage.db import init_db
 
 
 def main() -> None:
     from src.bot.handlers import (
+        handle_application_resume_choice,
         handle_edit_callback,
         handle_email_choice,
         handle_message,
@@ -20,6 +22,7 @@ def main() -> None:
     )
 
     # Initialize database
+    asyncio.run(run_startup_health_check(settings))
     asyncio.run(init_db(settings.database_path))
     log.info(f"Database initialized, path={str(settings.database_path)}")
 
@@ -47,6 +50,11 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(handle_edit_callback, pattern="^edit_"))
     app.add_handler(CallbackQueryHandler(handle_skip_callback, pattern="^skip_"))
     app.add_handler(CallbackQueryHandler(handle_email_choice, pattern="^email_"))
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_application_resume_choice, pattern="^application_resume_"
+        )
+    )
     app.add_handler(CallbackQueryHandler(handle_resume_choice, pattern="^resume_"))
     app.add_handler(CallbackQueryHandler(handle_template_choice, pattern="^template_"))
 
